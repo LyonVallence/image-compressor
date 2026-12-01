@@ -839,6 +839,10 @@ def run_compress(
             # 只替换前面重建的空目录；若有其他程序写入则停止，不覆盖额外数据。
             if os.path.islink(out_dir) or os.listdir(out_dir):
                 raise RuntimeError("输出目录被其他程序修改，未交付结果")
+
+            # Windows 不允许 os.replace() 直接覆盖一个已存在的目录。
+            # 这里已经确认输出目录为空，因此先删除空目录，再交付暂存目录。
+            os.rmdir(out_dir)
             os.replace(staging_dir, out_dir)
     except Exception as e:
         print(f"\n[错误] 任务失败: {e}")
