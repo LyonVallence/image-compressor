@@ -67,6 +67,15 @@ except AttributeError:
 # 工具方法
 # ============================================================
 
+def configure_console_encoding():
+    """统一控制台输出编码，避免 Windows 下中文输出出现 UnicodeEncodeError。"""
+    for stream in (sys.stdout, sys.stderr):
+        if stream is not None and hasattr(stream, "reconfigure"):
+            stream.reconfigure(
+                encoding="utf-8",
+                errors="replace"
+            )
+
 def get_size_kb(data: bytes, kb_base: int = 1000) -> float:
     """计算数据大小 KB。"""
     return len(data) / kb_base
@@ -970,4 +979,5 @@ def main():
 
 
 if __name__ == "__main__":
+    configure_console_encoding()
     sys.exit(main())
