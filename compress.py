@@ -12,7 +12,7 @@
   - JPG/JPEG：保留格式，使用 JPEG quality 二分法，必要时缩小尺寸；
   - PNG：保留格式和透明通道，使用 optimize=True，必要时缩小尺寸；
   - 已满足单张配额的图片原样复制，其余图片持续压缩，必要时缩小至 1×1；
-  - 无法解码的异常图片（如文件截断、损坏）原样复制到输出目录下的 skip 子目录，
+  - 无法解码的异常图片（如文件截断、损坏）原样复制到输出目录根目录，
     不参与单张配额和总大小统计，也不影响其余图片的处理；
   - 全部可处理图片先暂存，文件名、数量和总大小全部校验通过后，才交付完整输出目录；
   - 可处理图片必须全部输出；可处理图片压缩后仍超配额则整个任务失败并返回非零退出码；
@@ -21,7 +21,8 @@
   - 拒绝将源目录、源目录的祖先目录或符号链接作为输出目录；
   - 加 --zip 时，交付完成后把输出目录整体打包成 ZIP，文件名以 UTF-8 写入
     并设置 UTF-8 标志位（bit 11），在 Windows 资源管理器解压中文名不会乱码；
-    ZIP 默认放在输出目录同级，名称为 <输出目录名>.zip，不含 __MACOSX 等垃圾条目。
+    ZIP 默认放在输出目录同级，名称为 <输出目录名>.zip，不含 __MACOSX 等垃圾条目；
+    ZIP 校验成功后自动删除生成的输出目录，仅保留 ZIP 文件。
 
 用法：
     source /Users/super/miniconda3/bin/activate dev
@@ -48,10 +49,6 @@ from PIL import Image
 
 
 BYTES_PER_MB = 1_000_000
-
-# 无法解码的图片统一存放在输出目录下的该子目录，不参与配额统计。
-SKIP_DIR_NAME = "skip"
-
 
 # ============================================================
 # Pillow 版本兼容
@@ -380,20 +377,18 @@ def split_problem_images(directory: str, image_files):
         else:
             problem_files.append((fname, reason))
             print(
-                f"  [异常] 无法解码，将原样复制到 {SKIP_DIR_NAME} 目录: "
+                f"  [异常] 无法解码，将原样复制到输出目录根目录: "
                 f"{fname} ({reason})"
             )
 
     return good_files, problem_files
 
 
-def copy_problem_images(directory: str, problem_files, skip_dir: str):
-    """把异常图片原样复制到 skip 目录，便于人工排查或重新导出。"""
-    os.makedirs(skip_dir, exist_ok=True)
-
+def copy_problem_images(directory: str, problem_files, staging_dir: str):
+    """把异常图片原样复制到输出目录根目录，保持输出目录只有一级。"""
     for fname, _reason in problem_files:
         src_path = os.path.join(directory, fname)
-        dst_path = os.path.join(skip_dir, fname)
+        dst_path = os.path.join(staging_dir, fname)
         try:
             shutil.copy2(src_path, dst_path)
             if os.path.getsize(dst_path) != os.path.getsize(src_path):
@@ -552,11 +547,10 @@ def run_interactive():
     """双击运行 / 不带命令行参数时进入交互模式。"""
     print("=== JPG / PNG 批量压缩工具 ===\n")
     print("注意：已有输出目录及其全部内容会被删除并重建。\n")
-    print("提示：无法解码的异常图片会被原样复制到输出目录下的 skip 子目录，"
-          "不参与配额统计。\n")
+    print("提示：无法解码的异常图片会被原样复制到输出目录根目录，不参与压缩配额统计。\n")
 
     directory = input(
-        "请输入图片所在目录路径，然后回车："
+        "请输入图片所在目录完整路径，然后回车："
     ).strip().strip('"')
     if not directory:
         print("未输入目录，程序退出。")
@@ -765,7 +759,7 @@ def run_compress(
         return True
 
     # 先完整解码一次，把损坏/截断的图片分离出去，避免单张异常中断整批任务。
-    print(f"正在检查图片完整性（异常图片将复制到 {SKIP_DIR_NAME} 目录）...")
+    print("正在检查图片完整性（异常图片将原样复制到输出目录根目录）...")
     good_files, problem_files = split_problem_images(directory, image_files)
 
     total_limit_bytes = 0
@@ -784,7 +778,7 @@ def run_compress(
 
     print(
         f"共找到 {len(image_files)} 张图片：{len(good_files)} 张参与压缩，"
-        f"{len(problem_files)} 张无法解码将复制到 {SKIP_DIR_NAME} 目录。"
+        f"{len(problem_files)} 张无法解码将原样复制到输出目录根目录。"
     )
     if good_files:
         print(
@@ -803,9 +797,8 @@ def run_compress(
             prefix=".compress_",
             dir=os.path.dirname(out_dir),
         ) as staging_dir:
-            skip_dir = os.path.join(staging_dir, SKIP_DIR_NAME)
             if problem_files:
-                copy_problem_images(directory, problem_files, skip_dir)
+                copy_problem_images(directory, problem_files, staging_dir)
 
             success = 0
             copied_small = 0
@@ -817,16 +810,10 @@ def run_compress(
                 if success + copied_small != len(good_files):
                     raise RuntimeError("处理数量不一致，未交付结果")
 
-            # 正常图片必须与可处理清单一致，skip 子目录只包含异常图片。
-            expected_names = sorted(
-                good_files + ([SKIP_DIR_NAME] if problem_files else [])
-            )
+            # 输出目录根目录直接包含正常图片和异常图片，不创建子目录。
+            expected_names = sorted(good_files + problem_names)
             if sorted(os.listdir(staging_dir)) != expected_names:
                 raise RuntimeError("输出文件名或数量与源图片不一致，未交付结果")
-            if problem_files and sorted(os.listdir(skip_dir)) != problem_names:
-                raise RuntimeError(
-                    f"{SKIP_DIR_NAME} 目录内容与异常图片不一致，未交付结果"
-                )
 
             sizes = [
                 os.path.getsize(os.path.join(staging_dir, fname))
@@ -838,12 +825,6 @@ def run_compress(
                 or output_bytes > total_limit_bytes
             ):
                 raise RuntimeError("输出大小校验未通过，未交付结果")
-
-            # skip 目录的异常图片不计入配额，仅用于告知占用体积。
-            skip_bytes = sum(
-                os.path.getsize(os.path.join(skip_dir, fname))
-                for fname in problem_names
-            )
 
             # 只替换前面重建的空目录；若有其他程序写入则停止，不覆盖额外数据。
             if os.path.islink(out_dir) or os.listdir(out_dir):
@@ -859,6 +840,7 @@ def run_compress(
         return False
 
     # 交付完成后再打包 ZIP；打包失败时保留已交付的图片目录。
+    # ZIP 校验成功后删除临时输出目录，只保留 ZIP 文件。
     if zip_path:
         try:
             entry_count = package_output_dir(out_dir, zip_path)
@@ -866,38 +848,50 @@ def run_compress(
             print(f"\n[错误] ZIP 打包失败: {e}")
             print(f"图片结果已输出到: {out_dir}，但 ZIP 未生成。")
             return False
+
         zip_size = os.path.getsize(zip_path)
         print(
             f"\nZIP 打包完成（UTF-8 文件名，Windows 解压不会乱码）："
             f"{entry_count} 个文件，{zip_size} 字节，"
             f"ZIP 内顶层目录为 {os.path.basename(out_dir)}"
         )
+
+        try:
+            shutil.rmtree(out_dir)
+            print(f"已删除打包后的输出目录: {out_dir}")
+        except OSError as e:
+            print(f"\n[错误] ZIP 已生成，但删除输出目录失败: {e}")
+            print(f"请手动删除目录: {out_dir}")
+            print(f"ZIP 文件已保留: {zip_path}")
+            return False
+
         print(f"发送该 ZIP 到 Windows 即可: {zip_path}")
 
     if not good_files:
         print(
             f"\n[警告] 全部 {len(image_files)} 张图片都无法解码，"
-            f"已原样复制到 {SKIP_DIR_NAME} 目录，未生成任何压缩结果。"
+            "已原样复制到输出目录根目录，未生成任何压缩结果。"
         )
-        print(f"结果目录: {out_dir}")
+        if zip_path:
+            print(f"异常图片已打包到 ZIP: {zip_path}")
+        else:
+            print(f"结果目录: {out_dir}")
         return False
 
     print(
         f"\n完成：共 {len(image_files)} 张图片，"
         f"压缩 {success} 张，原样复制 {copied_small} 张，"
-        f"异常转入 {SKIP_DIR_NAME} {len(problem_files)} 张，数量和文件名校验通过。"
+        f"异常图片原样复制 {len(problem_files)} 张，数量和文件名校验通过。"
     )
     print(
         f"输出总大小（文件字节数）: {output_bytes} 字节 "
         f"（{output_bytes / BYTES_PER_MB:.6f}MB），"
         f"上限 {total_limit_bytes} 字节"
     )
-    if problem_files:
-        print(
-            f"{SKIP_DIR_NAME} 目录不参与配额统计，占用 {skip_bytes} 字节: "
-            f"{os.path.join(out_dir, SKIP_DIR_NAME)}"
-        )
-    print(f"全部原图未做任何修改，结果均在: {out_dir}")
+    if zip_path:
+        print(f"全部原图未做任何修改，压缩结果已打包到: {zip_path}")
+    else:
+        print(f"全部原图未做任何修改，结果均在: {out_dir}")
     return True
 
 
@@ -913,7 +907,7 @@ def main():
     parser = argparse.ArgumentParser(
         description=(
             "批量压缩全部 JPG/JPEG/PNG，确保数量一致且总大小不超限"
-            "（不修改原图；无法解码的图片复制到输出目录的 skip 子目录且不计入配额；"
+            "（不修改原图；无法解码的图片原样复制到输出目录根目录且不计入配额；"
             "已有输出目录及其全部内容会被删除并重建）"
         )
     )
